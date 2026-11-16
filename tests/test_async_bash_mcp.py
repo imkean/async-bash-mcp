@@ -4,6 +4,8 @@ import tempfile
 import time
 import uuid
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 from async_bash_mcp import (
     ProcessManager,
     spawn,
@@ -290,8 +292,25 @@ async def test_poll_tool_with_terminate(mock_context):
 @pytest.mark.asyncio
 async def test_poll_tool_invalid_id(mock_context):
     """Test poll tool with invalid process ID"""
-    with pytest.raises(ValueError):
+    with pytest.raises(ToolError, match="not found in this MCP session"):
         await poll(999, wait=100, ctx=mock_context)
+
+
+@pytest.mark.asyncio
+async def test_tool_errors_reach_the_model(mock_context):
+    """A rejected command must carry its reason, not just the tool name.
+
+    Plain exceptions are logged as crashes and the client only sees
+    "Error executing tool spawn"; ToolError is returned as is_error content.
+    """
+    with pytest.raises(ToolError, match="potentially dangerous pattern"):
+        await spawn("rm -rf /", ctx=mock_context)
+
+    with pytest.raises(ToolError, match="Working directory does not exist"):
+        await spawn("echo hi", cwd="/nonexistent/for/sure", ctx=mock_context)
+
+    with pytest.raises(ToolError, match="Wait time must be >= 0"):
+        await poll(1, wait=-1, ctx=mock_context)
 
 
 @pytest.mark.asyncio
@@ -373,11 +392,11 @@ async def test_session_isolation():
     pid2 = spawn_result2.id
 
     # Client 1 should not be able to access client 2's process
-    with pytest.raises(ValueError, match=f"Process {pid2} not found"):
+    with pytest.raises(ToolError, match=f"Process {pid2} not found"):
         await poll(pid2, wait=100, ctx=context1)
 
     # Client 2 should not be able to access client 1's process
-    with pytest.raises(ValueError, match=f"Process {pid1} not found"):
+    with pytest.raises(ToolError, match=f"Process {pid1} not found"):
         await poll(pid1, wait=100, ctx=context2)
 
     # Each client should only see its own processes

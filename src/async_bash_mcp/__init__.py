@@ -35,6 +35,7 @@ from platformdirs import user_log_dir
 from pydantic import BaseModel
 
 from mcp.server.mcpserver import MCPServer, Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.session import ServerSession
 
 
@@ -264,19 +265,21 @@ class ProcessManager:
             raise ValueError("Working directory cannot be empty string")
 
         try:
-            # Resolve and validate path
+            # Resolve first: a malformed path (embedded NUL) raises here.
             path = Path(cwd).resolve()
-
-            # Check if path exists and is a directory
-            if not path.exists():
-                raise ValueError(f"Working directory does not exist: {cwd}")
-            if not path.is_dir():
-                raise ValueError(f"Working directory is not a directory: {cwd}")
-
-            # Convert back to string
-            return str(path)
+            exists = path.exists()
+            is_dir = path.is_dir()
         except (OSError, ValueError) as e:
-            raise ValueError(f"Invalid working directory: {e}")
+            raise ValueError(f"Invalid working directory {cwd!r}: {e}") from e
+
+        # Check outside the try: these ValueError messages must reach the model
+        # verbatim, not re-wrapped as "Invalid working directory".
+        if not exists:
+            raise ValueError(f"Working directory does not exist: {cwd}")
+        if not is_dir:
+            raise ValueError(f"Working directory is not a directory: {cwd}")
+
+        return str(path)
 
     async def spawn_process(self, command: str, cwd: Optional[str] = None) -> int:
         # [fork] Mark the manager busy before the first await, so the reaper
@@ -479,7 +482,14 @@ class ProcessManager:
 
         with self._lock:
             if process_id not in self._processes:
-                raise ValueError(f"Process {process_id} not found")
+                # Ids are scoped to the MCP session that spawned them (and a
+                # finished process is forgotten once its result was collected).
+                raise ValueError(
+                    f"Process {process_id} not found in this MCP session. "
+                    "Process ids belong to the session that spawned them: "
+                    "after a reconnect, or from a subagent session, run the "
+                    "command again."
+                )
 
             process_info = self._processes[process_id]
             process_info.last_poll = time.time()
@@ -783,7 +793,12 @@ async def spawn(
     progress_message = (cwd or "") + "$ " + command
     await ctx.report_progress(0, message=progress_message)
     pm = get_client_process_manager(client_id)
-    process_id = await pm.spawn_process(command, cwd)
+    try:
+        process_id = await pm.spawn_process(command, cwd)
+    except (ValueError, OSError) as exc:
+        # Unexpected exceptions reach the model as a bare "Error executing tool
+        # spawn"; ToolError carries the reason through as is_error content.
+        raise ToolError(str(exc)) from exc
     await ctx.report_progress(1, message=progress_message)
     return SpawnResult(id=process_id)
 
@@ -825,7 +840,7 @@ async def poll(
         PollResult with incremental stdout/stderr, elapsed time, and finished flag
     """
     if wait < 0:
-        raise ValueError("Wait time must be >= 0 milliseconds")
+        raise ToolError("Wait time must be >= 0 milliseconds")
 
     async def progress_callback(elapsed_ms, message):
         try:
@@ -839,7 +854,9 @@ async def poll(
         result = await pm.poll_process(process_id, wait, terminate, progress_callback)
         return PollResult(**result)
     except ValueError as e:
-        raise ValueError(str(e))
+        # See spawn: a plain ValueError is logged as a crash and the model only
+        # sees "Error executing tool poll".
+        raise ToolError(str(e)) from e
 
 
 def main():
