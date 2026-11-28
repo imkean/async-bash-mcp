@@ -26,7 +26,7 @@ Agents operating here
 MCP SDK 2.x (see notes/mcp2-port.md)
 
 - The server class is `MCPServer` (`mcp.server.mcpserver`), not `FastMCP`.
-- There is no `Context.client_id`; scope per-client state with `_client_key(ctx)`, which reads the transport session (`mcp-session-id` header, else the SSE `session_id` query parameter, else a constant for stdio).
+- There is no `Context.client_id`; scope per-client state with `_client_key(ctx)`. The default `ASYNC_BASH_SCOPE=global` returns one shared table on purpose: pids must survive reconnects and be reachable from subagent sessions. `session` opts into the old per-session keying (header/query/constant).
 - Transport options are arguments to `mcp.run(...)`, not `mcp.settings`.
 - `_meta` is a TypedDict: read `meta.get("progress_token")`, not `meta.progressToken`.
 - Do not key per-client state on `id(ctx.session)` / `id(ctx.request_context)`; v2 builds a fresh proxy per request.

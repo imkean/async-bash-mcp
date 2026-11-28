@@ -12,9 +12,10 @@ upstream are marked with "[fork]" and cover:
   pruning (upstream leaked processes and entries when a client vanished)
 * configurable shell and default working directory
 * process ids that do not collide with ids from a previous server run
-* runs on MCP Python SDK 2.x, where ``FastMCP`` is ``MCPServer`` and
-  ``Context.client_id`` no longer exists (per-client state is keyed on the
-  transport session instead -- see ``_client_key``)
+* runs on MCP Python SDK 2.x (``FastMCP`` is ``MCPServer``)
+* one process table for the whole server by default, so a pid stays reachable
+  across reconnects and from a subagent session
+  (``ASYNC_BASH_SCOPE=session`` opts into per-session isolation)
 """
 
 import asyncio
@@ -74,6 +75,17 @@ FINISHED_RETENTION = _env_int("ASYNC_BASH_FINISHED_RETENTION", 3600)
 
 # [fork] How often the reaper runs.
 REAP_INTERVAL = _env_int("ASYNC_BASH_REAP_INTERVAL", 60)
+
+# [fork] Which process table a caller uses. "global" (default) gives every
+# session one table, so a pid survives a reconnect and a subagent can poll a
+# command its parent started. "session" isolates callers by MCP session, which
+# only makes sense when several people share one server. See ``_client_key``
+# for why the per-session key cannot be the default.
+SCOPE = (
+    "session"
+    if (os.environ.get("ASYNC_BASH_SCOPE") or "global").strip().lower() == "session"
+    else "global"
+)
 
 
 # ``rm`` with recursive+force flags aimed at the filesystem root. The target has
@@ -482,14 +494,9 @@ class ProcessManager:
 
         with self._lock:
             if process_id not in self._processes:
-                # Ids are scoped to the MCP session that spawned them (and a
-                # finished process is forgotten once its result was collected).
-                raise ValueError(
-                    f"Process {process_id} not found in this MCP session. "
-                    "Process ids belong to the session that spawned them: "
-                    "after a reconnect, or from a subagent session, run the "
-                    "command again."
-                )
+                # Finished processes are forgotten once their result has been
+                # collected, and a restart drops every id.
+                raise ValueError(_not_found_message(process_id))
 
             process_info = self._processes[process_id]
             process_info.last_poll = time.time()
@@ -556,6 +563,9 @@ class ProcessManager:
 
 # Pydantic models for structured output
 class SpawnResult(BaseModel):
+    process_id: int
+    # Deprecated alias: earlier versions returned only ``id``, and prompts and
+    # callers still read it. ``poll`` accepts either name.
     id: int
 
 
@@ -583,24 +593,24 @@ client_lock = threading.Lock()
 
 
 def _client_key(ctx) -> str:
-    """Identify the caller's connection, for scoping processes. [fork]
+    """Which process table this caller uses. [fork]
 
-    v1 read ``Context.client_id``, which only ever echoed a non-standard
-    ``client_id`` key from the request's ``_meta`` -- nothing in the SDK or the
-    spec populates it, so every real client shared one manager. v2 removed the
-    attribute entirely.
+    Default is one global table. Per-session keying looked tidier, but it is not
+    stable in practice: a client whose first tool call *opens* the MCP session
+    sends no ``mcp-session-id`` header on that request and one on every later
+    request (opencode v2.4.2 does exactly this), so ``spawn`` and ``poll`` landed
+    in different tables and every id came back "not found". Pids also have to
+    stay reachable after a reconnect and from a subagent session, which a
+    per-session key can never provide.
 
-    Key on what the transport actually tells us instead:
-
-    * Streamable HTTP: the ``mcp-session-id`` header, stable across requests.
-    * Legacy SSE: the ``session_id`` query parameter on the POST endpoint.
-    * stdio: one client per process, so a constant is correct.
-    * Anything else (stateless HTTP, in-process clients): also the constant,
-      matching v1's effective behaviour of one shared manager.
-
-    A ``client_id`` attribute is still honoured before falling back to the
-    stdio constant, which keeps the test doubles and v1-style callers working.
+    ``ASYNC_BASH_SCOPE=session`` restores isolation for a shared server: the key
+    is then the streamable HTTP ``mcp-session-id`` header, the legacy SSE
+    ``session_id`` query parameter, an injected ``client_id`` (test doubles),
+    or a constant for stdio, where one client per process is correct.
     """
+    if SCOPE != "session":
+        return "global"
+
     request_context = getattr(ctx, "request_context", None)
     request = getattr(request_context, "request", None)
     if request is not None:
@@ -617,6 +627,22 @@ def _client_key(ctx) -> str:
     if client_id:
         return str(client_id)
     return "stdio"
+
+
+def _not_found_message(process_id: int) -> str:
+    """Explain a missing id in terms of the active scope. [fork]"""
+    if SCOPE == "session":
+        return (
+            f"Process {process_id} not found in this MCP session. "
+            "Process ids belong to the session that spawned them: "
+            "after a reconnect, or from a subagent session, run the "
+            "command again."
+        )
+    return (
+        f"Process {process_id} not found: its result was already collected, "
+        "or the id predates a server restart. Run the command again if you "
+        "still need it."
+    )
 
 
 def _drop_client_manager_if_empty(client_id: str, pm: ProcessManager) -> None:
@@ -784,9 +810,12 @@ async def spawn(
     meta = ctx.request_context.meta
     progress_token = meta.get("progress_token") if meta else None
     client_id = _client_key(ctx)
-    # Register before spawning: a process that starts and then loses its client
-    # mid-call must still be cleaned up.
-    _register_session_cleanup(ctx, client_id)
+    if SCOPE == "session":
+        # Register before spawning: a process that starts and then loses its
+        # client mid-call must still be cleaned up. In global scope the table
+        # deliberately outlives the connection -- a reconnect or a subagent must
+        # still be able to poll the pid -- and the idle reaper is the backstop.
+        _register_session_cleanup(ctx, client_id)
     logger.info(
         f"Spawning process for client {client_id} with command: {command}, cwd: {cwd}, progress token: {progress_token}"
     )
@@ -800,7 +829,7 @@ async def spawn(
         # spawn"; ToolError carries the reason through as is_error content.
         raise ToolError(str(exc)) from exc
     await ctx.report_progress(1, message=progress_message)
-    return SpawnResult(id=process_id)
+    return SpawnResult(process_id=process_id, id=process_id)
 
 
 @mcp.tool()
@@ -818,9 +847,10 @@ async def list_processes(ctx: Context[ServerSession, dict] = None) -> ListResult
 
 @mcp.tool()
 async def poll(
-    process_id: int,
-    wait: int,
+    process_id: Optional[int] = None,
+    wait: int = 0,
     terminate: bool = False,
+    id: Optional[int] = None,
     ctx: Context[ServerSession, dict] = None,
 ) -> PollResult:
     """
@@ -831,7 +861,7 @@ async def poll(
     **TERMINATE THE PROCESS IF YOU NO LONGER NEED IT**. If you don't poll the process, it will continue running indefinitely.
 
     Args:
-        process_id: The process ID returned by spawn
+        process_id: The process id returned by spawn. May also be passed as `id`.
         wait: Maximum milliseconds to wait for process completion. Use 0 to
             return immediately with whatever output is buffered.
         terminate: If True, terminate the process with SIGTERM before returning results
@@ -839,6 +869,13 @@ async def poll(
     Returns:
         PollResult with incremental stdout/stderr, elapsed time, and finished flag
     """
+    # ``id`` is accepted because spawn returned ``{"id": ...}`` before 0.3.0, and
+    # prompts still tell models to reuse that name.
+    resolved_id = process_id if process_id is not None else id
+    if resolved_id is None:
+        raise ToolError(
+            "process_id is required: pass the process_id returned by spawn"
+        )
     if wait < 0:
         raise ToolError("Wait time must be >= 0 milliseconds")
 
@@ -851,7 +888,9 @@ async def poll(
 
     pm = get_client_process_manager(_client_key(ctx))
     try:
-        result = await pm.poll_process(process_id, wait, terminate, progress_callback)
+        result = await pm.poll_process(
+            resolved_id, wait, terminate, progress_callback
+        )
         return PollResult(**result)
     except ValueError as e:
         # See spawn: a plain ValueError is logged as a crash and the model only

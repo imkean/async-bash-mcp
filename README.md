@@ -20,10 +20,11 @@ long-lived HTTP server for every opencode instance. Everything below the
   under systemd, and `cwd` used to default to the server's own directory
 - process ids seeded from the clock, so ids from a previous run fail as
   "not found" instead of resolving to an unrelated new process
-- runs on MCP Python SDK 2.x (`FastMCP` is now `MCPServer`), and scopes each
-  client's processes to its transport session — v1 read `ctx.client_id`, which
-  is `None` for every real client, so all clients used to share one namespace
-  (upstream still pins `mcp<2`)
+- runs on MCP Python SDK 2.x (`FastMCP` is now `MCPServer`)
+- one process table for the whole server by default, so a pid stays usable
+  after a reconnect, from a subagent session, or from a client whose first tool
+  call opens the MCP session (`ASYNC_BASH_SCOPE=session` opts into per-session
+  isolation); upstream still pins `mcp<2`
 
 See [`deploy/README.md`](deploy/README.md) for the systemd + HTTP setup and the
 `ASYNC_BASH_*` environment knobs.

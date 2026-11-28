@@ -26,7 +26,7 @@ async def demo_async_bash_mcp():
 
             # A short command: spawn, then poll for the output.
             spawned = await session.call_tool("spawn", {"command": "echo hello"})
-            process_id = spawned.structured_content["id"]
+            process_id = spawned.structured_content["process_id"]
             print(f"Spawned {process_id}")
 
             polled = await session.call_tool(
@@ -41,7 +41,7 @@ async def demo_async_bash_mcp():
                 "spawn",
                 {"command": "for i in 1 2 3; do echo step $i; sleep 1; done"},
             )
-            long_id = long_running.structured_content["id"]
+            long_id = long_running.structured_content["process_id"]
             print(f"Spawned {long_id}")
 
             for _ in range(4):
@@ -59,7 +59,7 @@ async def demo_async_bash_mcp():
             cwd_spawned = await session.call_tool(
                 "spawn", {"command": "pwd", "cwd": "/tmp"}
             )
-            cwd_id = cwd_spawned.structured_content["id"]
+            cwd_id = cwd_spawned.structured_content["process_id"]
             polled = await session.call_tool(
                 "poll", {"process_id": cwd_id, "wait": 5000}
             )

@@ -55,7 +55,9 @@ def http_server():
 async def _spawn(session, command: str) -> int:
     result = await session.call_tool("spawn", {"command": command})
     assert not result.is_error, result
-    return result.structured_content["id"]
+    # `id` is the deprecated alias; `process_id` is what poll documents.
+    assert result.structured_content["id"] == result.structured_content["process_id"]
+    return result.structured_content["process_id"]
 
 
 async def _poll(session, process_id: int, wait: int = 5000, terminate: bool = False):
@@ -110,13 +112,15 @@ async def test_http_transport_round_trip(http_server):
 
 
 @pytest.mark.asyncio
-async def test_disconnect_terminates_session_processes(http_server):
+async def test_disconnect_terminates_session_processes(http_server, monkeypatch):
     """A vanished client must not leave its commands running.
 
-    SDK 2.x unwinds the connection's exit stack on teardown, and the server
-    pushes its cleanup there, so this should happen moments after the DELETE
-    rather than after ASYNC_BASH_IDLE_TIMEOUT.
+    Only applies to the opt-in session scope: with the default global scope the
+    table outlives the connection on purpose, so a reconnect or a subagent can
+    still collect the output.
     """
+    monkeypatch.setattr(abm, "SCOPE", "session")
+
     async with streamable_http_client(http_server) as (read, write, *_):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -143,12 +147,14 @@ async def test_disconnect_terminates_session_processes(http_server):
 
 
 @pytest.mark.asyncio
-async def test_http_sessions_are_isolated(http_server):
+async def test_http_sessions_are_isolated_in_session_scope(http_server, monkeypatch):
+    """ASYNC_BASH_SCOPE=session is the opt-in isolation mode."""
+    monkeypatch.setattr(abm, "SCOPE", "session")
+
     async with streamable_http_client(http_server) as (read_a, write_a, *_):
         async with ClientSession(read_a, write_a) as session_a:
             await session_a.initialize()
             process_id = await _spawn(session_a, "sleep 30")
-
             try:
                 async with streamable_http_client(http_server) as (
                     read_b,
@@ -165,3 +171,30 @@ async def test_http_sessions_are_isolated(http_server):
                         assert polled.is_error, "session B saw session A's process"
             finally:
                 await _poll(session_a, process_id, wait=5000, terminate=True)
+
+
+@pytest.mark.asyncio
+async def test_global_scope_shares_processes_across_sessions(http_server):
+    """Default scope: a pid from one MCP session is usable from another.
+
+    This is the opencode case -- the connection that opened the MCP session is
+    not necessarily the one that polls, and a subagent gets its own.
+    """
+    async with streamable_http_client(http_server) as (read_a, write_a, *_):
+        async with ClientSession(read_a, write_a) as session_a:
+            await session_a.initialize()
+            process_id = await _spawn(session_a, "echo shared-across-sessions")
+
+            async with streamable_http_client(http_server) as (read_b, write_b, *_):
+                async with ClientSession(read_b, write_b) as session_b:
+                    await session_b.initialize()
+
+                    listed = await session_b.call_tool("list_processes", {})
+                    ids = [p["ID"] for p in listed.structured_content["processes"]]
+                    assert process_id in ids
+
+                    polled = await _poll(session_b, process_id)
+                    assert not polled.is_error, polled
+                    assert polled.structured_content["stdout"] == (
+                        "shared-across-sessions\n"
+                    )

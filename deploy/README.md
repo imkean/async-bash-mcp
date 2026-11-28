@@ -63,6 +63,7 @@ for the real figure.
 | `ASYNC_BASH_IDLE_TIMEOUT` | `1800` | kill processes not polled for this long (0 = off) |
 | `ASYNC_BASH_FINISHED_RETENTION` | `3600` | forget finished bookkeeping after this long |
 | `ASYNC_BASH_REAP_INTERVAL` | `60` | reaper period |
+| `ASYNC_BASH_SCOPE` | `global` | process table scope: `global` (shared, survives reconnects) or `session` |
 | `ASYNC_BASH_HOST` / `ASYNC_BASH_PORT` | `127.0.0.1` / `8769` | listen address for HTTP transports |
 
 ## Known limits
@@ -73,12 +74,13 @@ for the real figure.
   active.
 - No authentication. The port is bound to loopback; anything running as this
   user can drive the server, which means arbitrary command execution.
-- **Processes are scoped to the transport session.** Each streamable HTTP
-  `mcp-session-id` gets its own process namespace, so two opencode sessions
-  cannot see or poll each other's processes. When a session disconnects its
-  processes are terminated immediately (the server pushes cleanup onto the
-  SDK's per-connection teardown stack), so a vanished editor no longer leaves
-  commands running; `ASYNC_BASH_IDLE_TIMEOUT` stays as the backstop for clients
-  that disappear without a clean disconnect.
+- **One process table for the whole server.** A pid stays usable after a
+  reconnect, from a subagent session, and from a client whose first tool call
+  opens the MCP session — opencode v2.4.2 does the last one, which is why
+  per-session keying made every `poll` answer "not found". `ASYNC_BASH_SCOPE=session`
+  restores isolation for a server shared by several people; only in that mode are
+  a disconnecting session's processes terminated immediately. In the default
+  global mode nothing is killed on disconnect, so the levers that bound leaks are
+  `ASYNC_BASH_IDLE_TIMEOUT` and an explicit `poll(terminate=true)`.
 - A server restart drops in-flight results. Ids are seeded from the clock so a
   stale id fails as "not found" instead of resolving to a new process.
