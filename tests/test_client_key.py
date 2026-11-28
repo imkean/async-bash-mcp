@@ -1,13 +1,18 @@
-"""Per-connection scoping, a regression guard for the SDK 2.x port.
+"""Process-table scoping (``_client_key``) and empty-manager pruning.
 
-SDK 1.x scoped processes by ``Context.client_id``, which only ever echoed a
-non-standard ``client_id`` key from a request's ``_meta``. Nothing populates
-that, so every real client shared one ``ProcessManager`` and the unit tests
-could not tell, because their doubles injected a random id. SDK 2.x removed
-the attribute, so ``_client_key`` resolves the connection from the transport.
+Since 0.3.0 the default scope is global: one table for the whole server. That is
+not just a preference -- a client whose first tool call *opens* the MCP session
+sends no ``mcp-session-id`` header on that request and one on every later
+request (opencode v2.4.2), so a header-based key put ``spawn`` and ``poll`` in
+different tables. Pids also have to stay reachable after a reconnect and from a
+subagent session.
+
+``ASYNC_BASH_SCOPE=session`` keeps the isolation feature for shared servers.
 """
 
 import types
+
+import pytest
 
 import async_bash_mcp as abm
 
@@ -29,35 +34,61 @@ def make_ctx(*, headers=None, query=None, client_id=None, with_request=True):
     return ctx
 
 
-def test_http_session_id_is_stable_across_requests():
-    """Each request gets a fresh Context, so the key cannot come from it."""
+@pytest.fixture
+def session_scope(monkeypatch):
+    monkeypatch.setattr(abm, "SCOPE", "session")
+
+
+def test_global_is_the_default(monkeypatch):
+    monkeypatch.setattr(abm, "SCOPE", "global")
+
+    assert abm._client_key(make_ctx()) == "global"
+
+
+def test_opening_request_without_a_header_shares_the_table():
+    """The opencode v2.4.2 pattern: the first tool call opens the session, so it
+    carries no session header, while the follow-up ``poll`` does. Both must land
+    in the same table or every pid reads as not found."""
+    opening_request = make_ctx()
+    follow_up_request = make_ctx(headers={"mcp-session-id": "abc"})
+
+    assert abm._client_key(opening_request) == "global"
+    assert abm._client_key(follow_up_request) == "global"
+
+
+def test_unknown_scope_falls_back_to_global(monkeypatch):
+    monkeypatch.setattr(abm, "SCOPE", "typo")
+
+    assert abm._client_key(make_ctx(headers={"mcp-session-id": "abc"})) == "global"
+
+
+def test_session_scope_keys_on_the_header(session_scope):
     first = make_ctx(headers={"mcp-session-id": "abc"})
     second = make_ctx(headers={"mcp-session-id": "abc"})
+    other = make_ctx(headers={"mcp-session-id": "def"})
 
     assert abm._client_key(first) == abm._client_key(second) == "http:abc"
+    assert abm._client_key(first) != abm._client_key(other)
 
 
-def test_http_sessions_are_isolated():
-    first = make_ctx(headers={"mcp-session-id": "abc"})
-    second = make_ctx(headers={"mcp-session-id": "def"})
-
-    assert abm._client_key(first) != abm._client_key(second)
+def test_session_scope_sse_query(session_scope):
+    assert abm._client_key(make_ctx(query={"session_id": "s1"})) == "sse:s1"
 
 
-def test_sse_session_comes_from_the_query_string():
-    ctx = make_ctx(query={"session_id": "s1"})
-
-    assert abm._client_key(ctx) == "sse:s1"
-
-
-def test_stdio_is_a_single_client():
+def test_session_scope_stdio_constant(session_scope):
     assert abm._client_key(make_ctx()) == "stdio"
 
 
-def test_injected_client_id_still_works():
-    ctx = make_ctx(client_id="legacy")
+def test_session_scope_injected_client_id(session_scope):
+    assert abm._client_key(make_ctx(client_id="legacy")) == "legacy"
 
-    assert abm._client_key(ctx) == "legacy"
+
+def test_not_found_message_follows_the_scope(monkeypatch):
+    monkeypatch.setattr(abm, "SCOPE", "global")
+    assert "restart" in abm._not_found_message(7)
+
+    monkeypatch.setattr(abm, "SCOPE", "session")
+    assert "this MCP session" in abm._not_found_message(7)
 
 
 def test_empty_manager_is_pruned():

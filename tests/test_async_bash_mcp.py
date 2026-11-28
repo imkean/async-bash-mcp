@@ -6,6 +6,7 @@ import uuid
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+import async_bash_mcp as abm
 from async_bash_mcp import (
     ProcessManager,
     spawn,
@@ -292,8 +293,49 @@ async def test_poll_tool_with_terminate(mock_context):
 @pytest.mark.asyncio
 async def test_poll_tool_invalid_id(mock_context):
     """Test poll tool with invalid process ID"""
-    with pytest.raises(ToolError, match="not found in this MCP session"):
+    with pytest.raises(ToolError, match="not found"):
         await poll(999, wait=100, ctx=mock_context)
+
+
+@pytest.mark.asyncio
+async def test_spawn_returns_process_id(mock_context):
+    """spawn used to return only ``id`` while poll wanted ``process_id``, which
+    had models send the wrong argument (the "Missing key" failures)."""
+    result = await spawn("echo hi", ctx=mock_context)
+
+    assert result.process_id > 0
+    assert result.id == result.process_id
+
+
+@pytest.mark.asyncio
+async def test_poll_accepts_the_id_alias(mock_context):
+    spawned = await spawn("echo alias", ctx=mock_context)
+
+    result = await poll(id=spawned.process_id, wait=500, ctx=mock_context)
+
+    assert "alias" in result.stdout
+
+
+@pytest.mark.asyncio
+async def test_poll_requires_some_id(mock_context):
+    with pytest.raises(ToolError, match="process_id is required"):
+        await poll(wait=100, ctx=mock_context)
+
+
+@pytest.mark.asyncio
+async def test_global_scope_shares_processes_across_contexts():
+    """Default scope: a pid spawned by one caller is pollable by another.
+
+    This is the opencode case -- a reconnected session or a subagent must be able
+    to collect the output of a command the parent started.
+    """
+    context1 = MockContext("client_1")
+    context2 = MockContext("client_2")
+
+    spawned = await spawn("echo shared", ctx=context1)
+    result = await poll(spawned.process_id, wait=500, ctx=context2)
+
+    assert "shared" in result.stdout
 
 
 @pytest.mark.asyncio
@@ -378,8 +420,14 @@ async def test_long_output_handling(process_manager):
 
 
 @pytest.mark.asyncio
-async def test_session_isolation():
-    """Test that different clients cannot access each other's processes"""
+async def test_session_isolation(monkeypatch):
+    """Test that different clients cannot access each other's processes.
+
+    Isolation is opt-in since 0.3.0 (ASYNC_BASH_SCOPE=session); the default is
+    one shared table so pids survive reconnects and subagents.
+    """
+    monkeypatch.setattr(abm, "SCOPE", "session")
+
     context1 = MockContext("client_1")
     context2 = MockContext("client_2")
 
